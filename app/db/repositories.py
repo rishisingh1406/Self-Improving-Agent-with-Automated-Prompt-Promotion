@@ -3,7 +3,17 @@ from datetime import datetime
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from app.db.models import Agent, PromptVersion, PromptChangelog
+from app.db.models import (
+    Agent,
+    PromptChangelog,
+    PromptVersion,
+)
+from app.evaluation.models import EvaluationSummary
+from app.promotion.decision import evaluate_promotion
+from app.promotion.models import (
+    PromotionDecision,
+    PromotionPolicy,
+)
 
 
 class PromptRegistry:
@@ -21,7 +31,6 @@ class PromptRegistry:
         name: str,
         description: str | None = None,
     ) -> Agent:
-
         agent = Agent(
             name=name,
             description=description,
@@ -33,8 +42,10 @@ class PromptRegistry:
 
         return agent
 
-    def get_agent(self, name: str) -> Agent | None:
-
+    def get_agent(
+        self,
+        name: str,
+    ) -> Agent | None:
         statement = select(Agent).where(
             Agent.name == name
         )
@@ -57,10 +68,14 @@ class PromptRegistry:
         correctness_score: float | None = None,
     ) -> PromptVersion:
 
-        statement = select(PromptVersion.version).where(
-            PromptVersion.agent_id == agent_id
-        ).order_by(
-            PromptVersion.version.desc()
+        statement = (
+            select(PromptVersion.version)
+            .where(
+                PromptVersion.agent_id == agent_id
+            )
+            .order_by(
+                PromptVersion.version.desc()
+            )
         )
 
         latest_version = self.db.scalar(statement)
@@ -120,13 +135,110 @@ class PromptRegistry:
         agent_id,
     ) -> list[PromptVersion]:
 
-        statement = select(PromptVersion).where(
-            PromptVersion.agent_id == agent_id
-        ).order_by(
-            PromptVersion.version.desc()
+        statement = (
+            select(PromptVersion)
+            .where(
+                PromptVersion.agent_id == agent_id
+            )
+            .order_by(
+                PromptVersion.version.desc()
+            )
         )
 
-        return list(self.db.scalars(statement).all())
+        return list(
+            self.db.scalars(statement).all()
+        )
+
+    # ---------------------------------------------------------
+    # PROMOTION DECISION
+    # ---------------------------------------------------------
+
+    def evaluate_candidate(
+        self,
+        agent_id,
+        candidate_version: int,
+        candidate_evaluation: EvaluationSummary,
+        policy: PromotionPolicy | None = None,
+    ) -> PromotionDecision:
+        """
+        Compare a candidate prompt against the currently
+        active prompt.
+
+        This method ONLY evaluates the promotion decision.
+        It does not activate the prompt.
+
+        Returns:
+            PromotionDecision containing:
+            - promote/reject decision
+            - baseline score
+            - candidate score
+            - improvement margin
+            - detected regressions
+            - explanation
+        """
+
+        baseline_prompt = self.get_active_prompt(
+            agent_id
+        )
+
+        if baseline_prompt is None:
+            raise ValueError(
+                "Cannot evaluate candidate promotion "
+                "because no active baseline prompt exists."
+            )
+
+        candidate_prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if candidate_prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if candidate_prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if policy is None:
+            policy = PromotionPolicy()
+
+        if (
+            baseline_prompt.overall_score is None
+            or baseline_prompt.faithfulness_score is None
+            or baseline_prompt.relevancy_score is None
+            or baseline_prompt.correctness_score is None
+        ):
+            raise ValueError(
+                "Active baseline prompt does not have "
+                "complete evaluation scores."
+            )
+
+        baseline_evaluation = EvaluationSummary(
+            total_cases=0,
+            passed_cases=0,
+            failed_cases=0,
+            overall_score=baseline_prompt.overall_score,
+            faithfulness_score=(
+                baseline_prompt.faithfulness_score
+            ),
+            relevancy_score=(
+                baseline_prompt.relevancy_score
+            ),
+            correctness_score=(
+                baseline_prompt.correctness_score
+            ),
+        )
+
+        return evaluate_promotion(
+            baseline=baseline_evaluation,
+            candidate=candidate_evaluation,
+            policy=policy,
+        )
 
     # ---------------------------------------------------------
     # PROMOTION
@@ -150,7 +262,9 @@ class PromptRegistry:
                 f"Prompt version {version} does not exist."
             )
 
-        current = self.get_active_prompt(agent_id)
+        current = self.get_active_prompt(
+            agent_id
+        )
 
         from_version = (
             current.version
@@ -202,11 +316,55 @@ class PromptRegistry:
         )
 
         self.db.add(changelog)
-
         self.db.commit()
         self.db.refresh(prompt)
 
         return prompt
+
+    # ---------------------------------------------------------
+    # PROMOTE IF APPROVED
+    # ---------------------------------------------------------
+
+    def promote_if_approved(
+        self,
+        agent_id,
+        candidate_version: int,
+        candidate_evaluation: EvaluationSummary,
+        policy: PromotionPolicy | None = None,
+        approved_by: str | None = None,
+    ) -> tuple[PromotionDecision, PromptVersion | None]:
+        """
+        Evaluate a candidate and promote it only when it
+        satisfies the Day 88 promotion policy.
+
+        Returns:
+
+            (
+                PromotionDecision,
+                promoted_prompt_or_none,
+            )
+
+        A rejected candidate is never activated.
+        """
+
+        decision = self.evaluate_candidate(
+            agent_id=agent_id,
+            candidate_version=candidate_version,
+            candidate_evaluation=candidate_evaluation,
+            policy=policy,
+        )
+
+        if not decision.promote:
+            return decision, None
+
+        promoted_prompt = self.promote_prompt(
+            agent_id=agent_id,
+            version=candidate_version,
+            reason=decision.reason,
+            approved_by=approved_by,
+        )
+
+        return decision, promoted_prompt
 
     # ---------------------------------------------------------
     # ROLLBACK
@@ -230,7 +388,9 @@ class PromptRegistry:
                 f"Prompt version {version} does not exist."
             )
 
-        current = self.get_active_prompt(agent_id)
+        current = self.get_active_prompt(
+            agent_id
+        )
 
         from_version = (
             current.version
@@ -267,7 +427,6 @@ class PromptRegistry:
         )
 
         self.db.add(changelog)
-
         self.db.commit()
         self.db.refresh(prompt)
 
@@ -282,12 +441,14 @@ class PromptRegistry:
         agent_id,
     ) -> list[PromptChangelog]:
 
-        statement = select(
-            PromptChangelog
-        ).where(
-            PromptChangelog.agent_id == agent_id
-        ).order_by(
-            PromptChangelog.created_at.desc()
+        statement = (
+            select(PromptChangelog)
+            .where(
+                PromptChangelog.agent_id == agent_id
+            )
+            .order_by(
+                PromptChangelog.created_at.desc()
+            )
         )
 
         return list(
