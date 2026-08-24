@@ -8,8 +8,11 @@ from app.db.models import (
     PromptChangelog,
     PromptVersion,
 )
+
 from app.evaluation.models import EvaluationSummary
+
 from app.promotion.decision import evaluate_promotion
+
 from app.promotion.models import (
     PromotionDecision,
     PromotionPolicy,
@@ -17,20 +20,33 @@ from app.promotion.models import (
 
 
 class PromptRegistry:
-    """Repository for versioned prompt management."""
+    """
+    Repository for versioned prompt management.
+
+    Responsibilities:
+
+    - Agent management
+    - Prompt version management
+    - Day 88 promotion evaluation
+    - Day 89 human approval workflow
+    - Production promotion
+    - Rollback
+    - Promotion changelog
+    """
 
     def __init__(self, db: Session):
         self.db = db
 
-    # ---------------------------------------------------------
+    # =========================================================
     # AGENTS
-    # ---------------------------------------------------------
+    # =========================================================
 
     def create_agent(
         self,
         name: str,
         description: str | None = None,
     ) -> Agent:
+
         agent = Agent(
             name=name,
             description=description,
@@ -46,15 +62,16 @@ class PromptRegistry:
         self,
         name: str,
     ) -> Agent | None:
+
         statement = select(Agent).where(
             Agent.name == name
         )
 
         return self.db.scalar(statement)
 
-    # ---------------------------------------------------------
+    # =========================================================
     # PROMPT VERSIONS
-    # ---------------------------------------------------------
+    # =========================================================
 
     def create_prompt_version(
         self,
@@ -91,8 +108,13 @@ class PromptRegistry:
             version=next_version,
             prompt_text=prompt_text,
             active=False,
+
+            # Day 89 HITL state
+            approval_status="none",
+
             parent_version=parent_version,
             change_reason=change_reason,
+
             overall_score=overall_score,
             faithfulness_score=faithfulness_score,
             relevancy_score=relevancy_score,
@@ -149,9 +171,9 @@ class PromptRegistry:
             self.db.scalars(statement).all()
         )
 
-    # ---------------------------------------------------------
-    # PROMOTION DECISION
-    # ---------------------------------------------------------
+    # =========================================================
+    # DAY 88 — PROMOTION DECISION
+    # =========================================================
 
     def evaluate_candidate(
         self,
@@ -161,20 +183,17 @@ class PromptRegistry:
         policy: PromotionPolicy | None = None,
     ) -> PromotionDecision:
         """
-        Compare a candidate prompt against the currently
-        active prompt.
+        Compare a candidate against the active baseline.
 
-        This method ONLY evaluates the promotion decision.
-        It does not activate the prompt.
+        This method ONLY evaluates the candidate.
 
-        Returns:
-            PromotionDecision containing:
-            - promote/reject decision
-            - baseline score
-            - candidate score
-            - improvement margin
-            - detected regressions
-            - explanation
+        It does NOT:
+
+        - request human approval
+        - activate the prompt
+        - modify production
+
+        Day 88 rules are enforced by evaluate_promotion().
         """
 
         baseline_prompt = self.get_active_prompt(
@@ -206,6 +225,10 @@ class PromptRegistry:
 
         if policy is None:
             policy = PromotionPolicy()
+
+        # -----------------------------------------------------
+        # Baseline must have complete evaluation data.
+        # -----------------------------------------------------
 
         if (
             baseline_prompt.overall_score is None
@@ -240,9 +263,281 @@ class PromptRegistry:
             policy=policy,
         )
 
-    # ---------------------------------------------------------
-    # PROMOTION
-    # ---------------------------------------------------------
+    # =========================================================
+    # DAY 89 — REQUEST HUMAN APPROVAL
+    # =========================================================
+
+    def request_approval(
+        self,
+        agent_id,
+        candidate_version: int,
+        decision: PromotionDecision,
+    ) -> PromptVersion:
+        """
+        Put a Day-88-approved candidate into the HITL queue.
+
+        The prompt remains inactive.
+
+        State transition:
+
+            none
+              ↓
+            pending
+
+        Production is NOT modified.
+        """
+
+        if not decision.promote:
+            raise ValueError(
+                "Cannot request human approval for a "
+                "candidate that failed the promotion policy."
+            )
+
+        prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if prompt.approval_status == "pending":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "already has a pending approval request."
+            )
+
+        if prompt.approval_status == "approved":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "has already been approved."
+            )
+
+        now = datetime.utcnow()
+
+        prompt.approval_status = "pending"
+        prompt.approval_reason = decision.reason
+        prompt.approval_requested_at = now
+        prompt.approval_decided_at = None
+        prompt.approved_by = None
+
+        changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=prompt.parent_version,
+            to_version=candidate_version,
+            action="approval_requested",
+            reason=decision.reason,
+            before_score=decision.baseline_score,
+            after_score=decision.candidate_score,
+            improvement_margin=decision.improvement_margin,
+            approved_by=None,
+        )
+
+        self.db.add(changelog)
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        return prompt
+
+    # =========================================================
+    # DAY 89 — HUMAN APPROVAL
+    # =========================================================
+
+    def approve_prompt(
+        self,
+        agent_id,
+        candidate_version: int,
+        approved_by: str,
+        reason: str | None = None,
+    ) -> PromptVersion:
+        """
+        Record explicit human approval.
+
+        IMPORTANT:
+
+        Approval is recorded first.
+
+        Only after the database confirms the candidate is
+        approved does this method call promote_prompt().
+
+        This guarantees that promote_prompt() itself remains
+        protected by the approval gate.
+        """
+
+        if not approved_by or not approved_by.strip():
+            raise ValueError(
+                "approved_by is required for human approval."
+            )
+
+        prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if prompt.approval_status != "pending":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                f"cannot be approved because its approval "
+                f"status is '{prompt.approval_status}'. "
+                "Only pending promotions can be approved."
+            )
+
+        now = datetime.utcnow()
+
+        prompt.approval_status = "approved"
+        prompt.approved_by = approved_by
+
+        prompt.approval_reason = (
+            reason
+            if reason is not None
+            else prompt.approval_reason
+        )
+
+        prompt.approval_decided_at = now
+
+        # -----------------------------------------------------
+        # Record approval before promotion.
+        # -----------------------------------------------------
+
+        approval_changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=prompt.parent_version,
+            to_version=candidate_version,
+            action="approval_granted",
+            reason=(
+                reason
+                if reason is not None
+                else "Human approval granted."
+            ),
+            before_score=None,
+            after_score=prompt.overall_score,
+            improvement_margin=None,
+            approved_by=approved_by,
+        )
+
+        self.db.add(approval_changelog)
+
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        # -----------------------------------------------------
+        # Only now is production promotion allowed.
+        # -----------------------------------------------------
+
+        return self.promote_prompt(
+            agent_id=agent_id,
+            version=candidate_version,
+            reason=(
+                reason
+                if reason is not None
+                else "Human approval granted."
+            ),
+            approved_by=approved_by,
+        )
+
+    # =========================================================
+    # DAY 89 — HUMAN REJECTION
+    # =========================================================
+
+    def reject_prompt(
+        self,
+        agent_id,
+        candidate_version: int,
+        rejected_by: str,
+        reason: str,
+    ) -> PromptVersion:
+        """
+        Reject a pending promotion.
+
+        Rejected prompts remain inactive.
+        """
+
+        if not rejected_by or not rejected_by.strip():
+            raise ValueError(
+                "rejected_by is required for rejection."
+            )
+
+        if not reason or not reason.strip():
+            raise ValueError(
+                "A rejection reason is required."
+            )
+
+        prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if prompt.approval_status != "pending":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                f"cannot be rejected because its approval "
+                f"status is '{prompt.approval_status}'. "
+                "Only pending promotions can be rejected."
+            )
+
+        now = datetime.utcnow()
+
+        prompt.approval_status = "rejected"
+        prompt.approved_by = rejected_by
+        prompt.approval_reason = reason
+        prompt.approval_decided_at = now
+        prompt.active = False
+
+        changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=prompt.parent_version,
+            to_version=candidate_version,
+            action="approval_rejected",
+            reason=reason,
+            before_score=None,
+            after_score=prompt.overall_score,
+            improvement_margin=None,
+            approved_by=rejected_by,
+        )
+
+        self.db.add(changelog)
+
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        return prompt
+
+    # =========================================================
+    # DAY 89 — PROMOTION GATE
+    # =========================================================
 
     def promote_prompt(
         self,
@@ -251,6 +546,19 @@ class PromptRegistry:
         reason: str,
         approved_by: str | None = None,
     ) -> PromptVersion:
+        """
+        Activate a prompt in production.
+
+        HARD SAFETY RULE:
+
+        A prompt can NEVER be promoted unless:
+
+            approval_status == "approved"
+
+        This protects production even if another piece of
+        application code accidentally calls promote_prompt()
+        directly.
+        """
 
         prompt = self.get_prompt(
             agent_id,
@@ -261,6 +569,29 @@ class PromptRegistry:
             raise ValueError(
                 f"Prompt version {version} does not exist."
             )
+
+        # -----------------------------------------------------
+        # HARD HUMAN APPROVAL GATE
+        # -----------------------------------------------------
+
+        if not prompt.active:
+
+            if prompt.approval_status != "approved":
+                raise PermissionError(
+                    f"Prompt version {version} cannot be "
+                    "promoted because explicit human approval "
+                    "has not been granted."
+                )
+
+            if not prompt.approved_by:
+                raise PermissionError(
+                    f"Prompt version {version} is marked "
+                    "approved but has no approver."
+                )
+
+        # -----------------------------------------------------
+        # Current production baseline
+        # -----------------------------------------------------
 
         current = self.get_active_prompt(
             agent_id
@@ -278,7 +609,10 @@ class PromptRegistry:
             else None
         )
 
+        # -----------------------------------------------------
         # Deactivate current production prompt.
+        # -----------------------------------------------------
+
         self.db.execute(
             update(PromptVersion)
             .where(
@@ -287,7 +621,10 @@ class PromptRegistry:
             .values(active=False)
         )
 
-        # Activate new prompt.
+        # -----------------------------------------------------
+        # Activate approved prompt.
+        # -----------------------------------------------------
+
         prompt.active = True
         prompt.promoted_at = datetime.utcnow()
 
@@ -312,18 +649,23 @@ class PromptRegistry:
             before_score=before_score,
             after_score=after_score,
             improvement_margin=improvement_margin,
-            approved_by=approved_by,
+            approved_by=(
+                approved_by
+                if approved_by is not None
+                else prompt.approved_by
+            ),
         )
 
         self.db.add(changelog)
+
         self.db.commit()
         self.db.refresh(prompt)
 
         return prompt
 
-    # ---------------------------------------------------------
-    # PROMOTE IF APPROVED
-    # ---------------------------------------------------------
+    # =========================================================
+    # DAY 89 — EVALUATE + REQUEST APPROVAL
+    # =========================================================
 
     def promote_if_approved(
         self,
@@ -331,20 +673,31 @@ class PromptRegistry:
         candidate_version: int,
         candidate_evaluation: EvaluationSummary,
         policy: PromotionPolicy | None = None,
-        approved_by: str | None = None,
-    ) -> tuple[PromotionDecision, PromptVersion | None]:
+    ) -> tuple[
+        PromotionDecision,
+        PromptVersion | None,
+    ]:
         """
-        Evaluate a candidate and promote it only when it
-        satisfies the Day 88 promotion policy.
+        Day 89 HITL entry point.
 
-        Returns:
+        Despite the historical method name
+        'promote_if_approved', this method DOES NOT promote.
 
-            (
-                PromotionDecision,
-                promoted_prompt_or_none,
-            )
+        It:
 
-        A rejected candidate is never activated.
+        1. Evaluates candidate using Day 88 policy.
+        2. Rejects candidates that fail.
+        3. Creates a human approval request for candidates
+           that pass.
+        4. Leaves the candidate inactive.
+
+        Human approval must subsequently call:
+
+            approve_prompt()
+
+        or:
+
+            reject_prompt()
         """
 
         decision = self.evaluate_candidate(
@@ -354,21 +707,30 @@ class PromptRegistry:
             policy=policy,
         )
 
+        # -----------------------------------------------------
+        # Day 88 policy failed.
+        # -----------------------------------------------------
+
         if not decision.promote:
             return decision, None
 
-        promoted_prompt = self.promote_prompt(
+        # -----------------------------------------------------
+        # Day 88 policy passed.
+        #
+        # Day 89 now requires human approval.
+        # -----------------------------------------------------
+
+        pending_prompt = self.request_approval(
             agent_id=agent_id,
-            version=candidate_version,
-            reason=decision.reason,
-            approved_by=approved_by,
+            candidate_version=candidate_version,
+            decision=decision,
         )
 
-        return decision, promoted_prompt
+        return decision, pending_prompt
 
-    # ---------------------------------------------------------
+    # =========================================================
     # ROLLBACK
-    # ---------------------------------------------------------
+    # =========================================================
 
     def rollback(
         self,
@@ -377,6 +739,15 @@ class PromptRegistry:
         reason: str,
         approved_by: str | None = None,
     ) -> PromptVersion:
+        """
+        Roll back to a previous prompt version.
+
+        Rollback is intentionally separate from normal
+        candidate promotion.
+
+        This is an operational recovery mechanism rather than
+        an automatic improvement promotion.
+        """
 
         prompt = self.get_prompt(
             agent_id,
@@ -427,14 +798,15 @@ class PromptRegistry:
         )
 
         self.db.add(changelog)
+
         self.db.commit()
         self.db.refresh(prompt)
 
         return prompt
 
-    # ---------------------------------------------------------
+    # =========================================================
     # CHANGELOG
-    # ---------------------------------------------------------
+    # =========================================================
 
     def get_changelog(
         self,

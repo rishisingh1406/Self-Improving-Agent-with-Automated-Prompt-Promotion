@@ -76,11 +76,19 @@ class PromptVersion(Base):
         nullable=False,
     )
 
+    # ---------------------------------------------------------
+    # PRODUCTION STATE
+    # ---------------------------------------------------------
+
     active: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
         nullable=False,
     )
+
+    # ---------------------------------------------------------
+    # EVALUATION SCORES
+    # ---------------------------------------------------------
 
     overall_score: Mapped[float | None] = mapped_column(
         Float,
@@ -102,6 +110,10 @@ class PromptVersion(Base):
         nullable=True,
     )
 
+    # ---------------------------------------------------------
+    # VERSION LINEAGE
+    # ---------------------------------------------------------
+
     parent_version: Mapped[int | None] = mapped_column(
         Integer,
         nullable=True,
@@ -112,6 +124,10 @@ class PromptVersion(Base):
         nullable=True,
     )
 
+    # ---------------------------------------------------------
+    # CREATION / PROMOTION
+    # ---------------------------------------------------------
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=datetime.utcnow,
@@ -119,6 +135,36 @@ class PromptVersion(Base):
     )
 
     promoted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # ---------------------------------------------------------
+    # HUMAN APPROVAL / HITL
+    # ---------------------------------------------------------
+
+    approval_status: Mapped[str] = mapped_column(
+        String(30),
+        default="none",
+        nullable=False,
+    )
+
+    approval_reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    approved_by: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    approval_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    approval_decided_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
@@ -137,6 +183,10 @@ class PromptVersion(Base):
         Index(
             "idx_prompt_versions_agent",
             "agent_id",
+        ),
+        Index(
+            "idx_prompt_versions_approval_status",
+            "approval_status",
         ),
     )
 
