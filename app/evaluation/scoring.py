@@ -45,21 +45,9 @@ def calculate_summary(
         total_cases=total,
         passed_cases=passed,
         failed_cases=failed,
-        overall_score=round(
-            overall_score,
-            4,
-        ),
-        faithfulness_score=round(
-            faithfulness,
-            4,
-        ),
-        relevancy_score=round(
-            relevancy,
-            4,
-        ),
-        correctness_score=round(
-            correctness,
-            4,
-        ),
+        overall_score=overall_score,
+        faithfulness_score=faithfulness,
+        relevancy_score=relevancy,
+        correctness_score=correctness,
         results=results,
     )

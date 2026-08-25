@@ -1,0 +1,914 @@
+﻿from app.improvement.candidate_generator import (
+    CandidateGenerator,
+)
+from app.schemas.candidate import FailureCase
+
+
+class FakeLLM:
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+
+        return """
+{
+    "prompt_text": "You are a Knowledge Graph RAG agent. Always ground your answers in retrieved evidence.",
+    "rationale": "The candidate adds explicit grounding instructions because the supplied failures show unsupported answers.",
+    "targeted_failures": ["case_17", "case_23"],
+    "expected_improvements": [
+        "Improve retrieval grounding",
+        "Reduce unsupported answers"
+    ]
+}
+"""
+
+
+def test_candidate_generation():
+
+    failures = [
+        FailureCase(
+            case_id="case_17",
+            input="What is entity X?",
+            expected=(
+                "Answer using retrieved "
+                "knowledge graph evidence."
+            ),
+            actual=(
+                "Entity X is a company."
+            ),
+            failure_reason=(
+                "Answer was not grounded "
+                "in retrieved evidence."
+            ),
+            metric="faithfulness",
+        ),
+        FailureCase(
+            case_id="case_23",
+            input="Explain entity Y.",
+            expected=(
+                "Use retrieved context "
+                "before answering."
+            ),
+            actual=(
+                "Entity Y is related to Z."
+            ),
+            failure_reason=(
+                "Retrieved evidence was ignored."
+            ),
+            metric="faithfulness",
+        ),
+    ]
+
+    generator = CandidateGenerator(
+        llm_client=FakeLLM()
+    )
+
+    candidate = generator.generate(
+        current_prompt=(
+            "You are a Knowledge Graph RAG agent."
+        ),
+        failures=failures,
+    )
+
+    assert candidate.prompt_text
+
+    assert candidate.rationale
+
+    assert "case_17" in (
+        candidate.targeted_failures
+    )
+
+    assert "case_23" in (
+        candidate.targeted_failures
+    )
+
+    assert (
+        "grounding"
+        in candidate.expected_improvements[0].lower()
+    )
+import pytest
+
+from app.hitl.state import (
+    PromotionState,
+    PromotionStateMachine,
+)
+
+from app.hitl.approval import (
+    ApprovalStatus,
+    HumanApprovalGate,
+)
+
+
+AGENT_ID = "test-agent"
+CANDIDATE_VERSION = 2
+
+
+# ============================================================
+# STATE MACHINE
+# ============================================================
+
+
+def create_state_machine():
+    machine = PromotionStateMachine()
+
+    machine.create(
+        agent_id=AGENT_ID,
+        candidate_version=CANDIDATE_VERSION,
+    )
+
+    return machine
+
+
+def move_to_approval(machine):
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    machine.mark_eligible(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Candidate passed evaluation.",
+    )
+
+    machine.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+
+def test_candidate_starts_created():
+    machine = create_state_machine()
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record is not None
+    assert record.state == PromotionState.CREATED
+
+
+def test_candidate_moves_to_evaluated():
+    machine = create_state_machine()
+
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.EVALUATED
+
+
+def test_candidate_becomes_eligible():
+    machine = create_state_machine()
+
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    machine.mark_eligible(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Score improved.",
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.ELIGIBLE
+    assert record.reason == "Score improved."
+
+
+def test_eligible_candidate_requires_human_approval():
+    machine = create_state_machine()
+
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    machine.mark_eligible(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    # Candidate is evaluation-eligible, but has NOT
+    # received human approval.
+    #
+    # Therefore production promotion MUST be blocked.
+    with pytest.raises(PermissionError):
+        machine.mark_promoted(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_candidate_enters_pending_approval():
+    machine = create_state_machine()
+
+    move_to_approval(machine)
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert (
+        record.state
+        == PromotionState.PENDING_APPROVAL
+    )
+
+
+def test_approval_allows_promotion():
+    machine = create_state_machine()
+
+    move_to_approval(machine)
+
+    machine.approve(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Reviewed and approved.",
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.APPROVED
+
+    machine.mark_promoted(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.PROMOTED
+
+
+def test_rejected_candidate_cannot_be_promoted():
+    machine = create_state_machine()
+
+    move_to_approval(machine)
+
+    machine.reject(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Candidate introduces undesirable behavior.",
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.REJECTED
+
+    with pytest.raises(PermissionError):
+        machine.mark_promoted(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_invalid_transition_is_blocked():
+    machine = create_state_machine()
+
+    with pytest.raises(ValueError):
+        machine.transition(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+            PromotionState.PROMOTED,
+        )
+
+
+# ============================================================
+# HUMAN APPROVAL GATE
+# ============================================================
+
+
+def test_approval_request_starts_pending():
+    gate = HumanApprovalGate()
+
+    request = gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert request.status == ApprovalStatus.PENDING
+    assert request.agent_id == AGENT_ID
+
+    assert (
+        request.candidate_version
+        == CANDIDATE_VERSION
+    )
+
+
+def test_pending_request_cannot_promote():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert (
+        gate.can_promote(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+        is False
+    )
+
+    with pytest.raises(PermissionError):
+        gate.require_approval(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_human_approval_allows_promotion():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    request = gate.approve(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        approved_by="rishi",
+        reason="Reviewed candidate.",
+    )
+
+    assert request.status == ApprovalStatus.APPROVED
+    assert request.approved_by == "rishi"
+    assert request.decided_at is not None
+
+    assert (
+        gate.can_promote(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+        is True
+    )
+
+    approved_request = gate.require_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert (
+        approved_request.status
+        == ApprovalStatus.APPROVED
+    )
+
+
+def test_human_rejection_blocks_promotion():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    request = gate.reject(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        rejected_by="rishi",
+        reason="Not safe to promote.",
+    )
+
+    assert request.status == ApprovalStatus.REJECTED
+
+    assert (
+        gate.can_promote(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+        is False
+    )
+
+    with pytest.raises(PermissionError):
+        gate.require_approval(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_rejection_requires_reason():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    with pytest.raises(ValueError):
+        gate.reject(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+            rejected_by="rishi",
+            reason="",
+        )
+
+
+def test_decision_cannot_be_changed():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    gate.approve(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        approved_by="rishi",
+    )
+
+    with pytest.raises(ValueError):
+        gate.reject(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+            rejected_by="rishi",
+            reason="Changed my mind.",
+        )
+from app.db.database import SessionLocal
+from app.db.repositories import PromptRegistry
+
+
+def main():
+    db = SessionLocal()
+
+    try:
+        registry = PromptRegistry(db)
+
+        # =====================================================
+        # 1. GET OR CREATE AGENT
+        # =====================================================
+
+        agent = registry.get_agent(
+            "knowledge-graph-rag"
+        )
+
+        if agent is None:
+            agent = registry.create_agent(
+                name="knowledge-graph-rag",
+                description=(
+                    "Knowledge Graph RAG agent "
+                    "from Project 3."
+                ),
+            )
+
+            print(
+                f"Created agent: {agent.name}"
+            )
+        else:
+            print(
+                f"Using existing agent: {agent.name}"
+            )
+
+        # =====================================================
+        # 2. CREATE NEW PROMPT VERSION
+        # =====================================================
+
+        current_prompt = registry.get_active_prompt(
+            agent.id
+        )
+
+        parent_version = (
+            current_prompt.version
+            if current_prompt is not None
+            else None
+        )
+
+        prompt = registry.create_prompt_version(
+            agent_id=agent.id,
+            prompt_text=(
+                "You are a Knowledge Graph RAG agent. "
+                "Answer using grounded evidence."
+            ),
+            change_reason=(
+                "Test prompt version creation."
+            ),
+            parent_version=parent_version,
+            overall_score=0.70,
+            faithfulness_score=0.80,
+            relevancy_score=0.68,
+            correctness_score=0.62,
+        )
+
+        print(
+            f"\nCreated prompt version: v{prompt.version}"
+        )
+
+        # =====================================================
+        # 3. PROMOTE PROMPT
+        # =====================================================
+
+        promoted = registry.promote_prompt(
+            agent_id=agent.id,
+            version=prompt.version,
+            reason=(
+                "Test promotion of new prompt version."
+            ),
+            approved_by="human",
+        )
+
+        print(
+            f"Production prompt: v{promoted.version}"
+        )
+
+        # =====================================================
+        # 4. VERIFY ACTIVE PROMPT
+        # =====================================================
+
+        active = registry.get_active_prompt(
+            agent.id
+        )
+
+        print(
+            f"Active prompt: v{active.version}"
+        )
+
+        # =====================================================
+        # 5. LIST ALL PROMPT VERSIONS
+        # =====================================================
+
+        versions = registry.list_versions(
+            agent.id
+        )
+
+        print("\nPrompt Versions:")
+
+        for version in versions:
+            status = (
+                "ACTIVE"
+                if version.active
+                else "inactive"
+            )
+
+            print(
+                f"  v{version.version} | "
+                f"{status} | "
+                f"score={version.overall_score} | "
+                f"parent=v{version.parent_version}"
+            )
+
+        # =====================================================
+        # 6. ROLLBACK
+        # =====================================================
+
+        # Select an older version if one exists.
+        older_versions = [
+            version
+            for version in versions
+            if version.version != active.version
+        ]
+
+        if older_versions:
+            rollback_version = older_versions[-1]
+
+            rolled_back = registry.rollback(
+                agent_id=agent.id,
+                version=rollback_version.version,
+                reason=(
+                    "Testing prompt rollback "
+                    "capability."
+                ),
+                approved_by="human",
+            )
+
+            print(
+                f"\nRolled back to: "
+                f"v{rolled_back.version}"
+            )
+
+            active_after_rollback = (
+                registry.get_active_prompt(
+                    agent.id
+                )
+            )
+
+            print(
+                f"Active after rollback: "
+                f"v{active_after_rollback.version}"
+            )
+
+        else:
+            print(
+                "\nRollback skipped: "
+                "no older prompt version exists."
+            )
+
+        # =====================================================
+        # 7. DISPLAY CHANGELOG
+        # =====================================================
+
+        changelog = registry.get_changelog(
+            agent.id
+        )
+
+        print("\nPrompt Changelog:")
+
+        if not changelog:
+            print("  No changelog entries found.")
+
+        else:
+            for entry in changelog:
+                from_version = (
+                    f"v{entry.from_version}"
+                    if entry.from_version is not None
+                    else "None"
+                )
+
+                print(
+                    f"  {entry.action.upper()} | "
+                    f"{from_version} â†’ "
+                    f"v{entry.to_version} | "
+                    f"reason={entry.reason} | "
+                    f"before={entry.before_score} | "
+                    f"after={entry.after_score} | "
+                    f"margin={entry.improvement_margin}"
+                )
+
+        # =====================================================
+        # 8. FINAL STATE
+        # =====================================================
+
+        final_active = registry.get_active_prompt(
+            agent.id
+        )
+
+        print("\n" + "=" * 60)
+        print("PROMPT REGISTRY TEST COMPLETE")
+        print("=" * 60)
+
+        print(
+            f"Agent: {agent.name}"
+        )
+
+        print(
+            f"Total versions: "
+            f"{len(versions)}"
+        )
+
+        print(
+            f"Current production version: "
+            f"v{final_active.version}"
+        )
+
+        print(
+            f"Changelog entries: "
+            f"{len(changelog)}"
+        )
+
+        print("=" * 60)
+
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
+from app.evaluation.models import EvaluationCase
+from app.evaluation.runner import EvaluationRunner
+from app.improvement.tournament import TournamentRunner
+
+
+def fake_answer_generator(
+    prompt: str,
+    question: str,
+) -> str:
+
+    if "improved" in prompt.lower():
+        return "The expected answer is correct."
+
+    return "The expected answer is correct."
+
+
+def test_tournament_runs_baseline_and_candidate():
+
+    # ---------------------------------------------------------
+    # Small suite for unit testing.
+    #
+    # The real production tournament uses 30 cases.
+    # ---------------------------------------------------------
+
+    cases = [
+        EvaluationCase(
+            case_id="case_1",
+            question="Test question",
+            expected_answer=(
+                "The expected answer is correct."
+            ),
+        ),
+        EvaluationCase(
+            case_id="case_2",
+            question="Another question",
+            expected_answer=(
+                "The expected answer is correct."
+            ),
+        ),
+    ]
+
+    # ---------------------------------------------------------
+    # Evaluation runner
+    # ---------------------------------------------------------
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    # ---------------------------------------------------------
+    # Tournament runner
+    #
+    # required_case_count=2 is ONLY for this unit test.
+    # Production defaults to 30.
+    # ---------------------------------------------------------
+
+    tournament = TournamentRunner(
+        evaluation_runner=evaluator,
+        required_case_count=2,
+    )
+
+    # ---------------------------------------------------------
+    # Run tournament
+    # ---------------------------------------------------------
+
+    result = tournament.run(
+        baseline_version=1,
+        baseline_prompt="Original prompt",
+        candidate_version=2,
+        candidate_prompt="Improved prompt",
+        cases=cases,
+    )
+
+    # ---------------------------------------------------------
+    # Verify versions
+    # ---------------------------------------------------------
+
+    assert result.baseline_version == 1
+    assert result.candidate_version == 2
+
+    # ---------------------------------------------------------
+    # Verify both prompts were evaluated against
+    # the complete test suite.
+    # ---------------------------------------------------------
+
+    assert result.baseline.total_cases == 2
+    assert result.candidate.total_cases == 2
+
+    # ---------------------------------------------------------
+    # Both prompts intentionally produce the same answer
+    # in this test, so their scores should be identical.
+    # ---------------------------------------------------------
+
+    assert (
+        result.baseline.overall_score
+        == result.candidate.overall_score
+    )
+
+    # ---------------------------------------------------------
+    # Verify score delta
+    # ---------------------------------------------------------
+
+    assert result.score_delta == 0.0
+
+
+def test_tournament_rejects_wrong_case_count():
+
+    cases = [
+        EvaluationCase(
+            case_id="case_1",
+            question="Test question",
+            expected_answer="Expected answer.",
+        )
+    ]
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    tournament = TournamentRunner(
+        evaluation_runner=evaluator,
+        required_case_count=2,
+    )
+
+    try:
+        tournament.run(
+            baseline_version=1,
+            baseline_prompt="Original prompt",
+            candidate_version=2,
+            candidate_prompt="Improved prompt",
+            cases=cases,
+        )
+
+        assert False, (
+            "Tournament should reject an incorrect "
+            "number of regression cases."
+        )
+
+    except ValueError as exc:
+
+        assert (
+            "requires exactly 2 regression cases"
+            in str(exc)
+        )
+
+
+def test_tournament_default_requires_30_cases():
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    # No required_case_count supplied.
+    # Therefore production default must be 30.
+    tournament = TournamentRunner(
+        evaluation_runner=evaluator,
+    )
+
+    assert (
+        tournament.required_case_count
+        == 30
+    )
+from app.db.database import SessionLocal
+from app.db.tournament_repository import (
+    TournamentRepository,
+)
+from app.evaluation.models import EvaluationCase
+from app.evaluation.runner import EvaluationRunner
+from app.improvement.tournament import TournamentRunner
+
+
+def fake_answer_generator(
+    prompt: str,
+    question: str,
+) -> str:
+
+    return "The expected answer is correct."
+
+
+def test_tournament_persistence():
+
+    cases = [
+        EvaluationCase(
+            case_id=f"case_{i:02d}",
+            question=f"Question {i}",
+            expected_answer=(
+                "The expected answer is correct."
+            ),
+        )
+        for i in range(1, 31)
+    ]
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    tournament_runner = TournamentRunner(
+        evaluation_runner=evaluator,
+    )
+
+    tournament = tournament_runner.run(
+        baseline_version=1,
+        baseline_prompt="Production prompt",
+        candidate_version=2,
+        candidate_prompt="Candidate prompt",
+        cases=cases,
+    )
+
+    assert tournament.baseline.total_cases == 30
+    assert tournament.candidate.total_cases == 30
+
+    db = SessionLocal()
+
+    try:
+        repository = TournamentRepository(db)
+
+        tournament_id = repository.save_tournament(
+            tournament
+        )
+
+        assert tournament_id is not None
+
+    finally:
+        db.close()

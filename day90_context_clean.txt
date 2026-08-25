@@ -1,0 +1,3201 @@
+﻿
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\api\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\api\approvals.py
+============================================================
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from app.db.database import get_db
+from app.db.repositories import PromptRegistry
+
+
+router = APIRouter(
+    prefix="/approvals",
+    tags=["Human Approval"],
+)
+
+
+# ============================================================
+# REQUEST MODELS
+# ============================================================
+
+
+class ApprovalDecisionRequest(BaseModel):
+    approved_by: str
+    reason: str | None = None
+
+
+class RejectionRequest(BaseModel):
+    rejected_by: str
+    reason: str
+
+
+# ============================================================
+# GET PENDING APPROVAL
+# ============================================================
+
+
+@router.get(
+    "/{agent_id}/{version}",
+)
+def get_approval(
+    agent_id: str,
+    version: int,
+    db: Session = Depends(get_db),
+):
+    """
+    Get the current approval state of a prompt version.
+    """
+
+    registry = PromptRegistry(db)
+
+    prompt = registry.get_prompt(
+        agent_id=agent_id,
+        version=version,
+    )
+
+    if prompt is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"Prompt version {version} "
+                "does not exist."
+            ),
+        )
+
+    return {
+        "agent_id": str(agent_id),
+        "version": prompt.version,
+        "approval_status": prompt.approval_status,
+        "approval_reason": prompt.approval_reason,
+        "approved_by": prompt.approved_by,
+        "approval_requested_at": (
+            prompt.approval_requested_at
+        ),
+        "approval_decided_at": (
+            prompt.approval_decided_at
+        ),
+        "active": prompt.active,
+    }
+
+
+# ============================================================
+# APPROVE PROMOTION
+# ============================================================
+
+
+@router.post(
+    "/{agent_id}/{version}/approve",
+)
+def approve_promotion(
+    agent_id: str,
+    version: int,
+    request: ApprovalDecisionRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Human approval gate.
+
+    A pending candidate becomes production only after
+    this endpoint is explicitly called.
+    """
+
+    registry = PromptRegistry(db)
+
+    try:
+        prompt = registry.approve_prompt(
+            agent_id=agent_id,
+            candidate_version=version,
+            approved_by=request.approved_by,
+            reason=request.reason,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        "status": "approved",
+        "message": (
+            f"Prompt version {version} "
+            "has been approved and promoted."
+        ),
+        "agent_id": str(agent_id),
+        "version": prompt.version,
+        "approval_status": prompt.approval_status,
+        "approved_by": prompt.approved_by,
+        "active": prompt.active,
+        "promoted_at": prompt.promoted_at,
+    }
+
+
+# ============================================================
+# REJECT PROMOTION
+# ============================================================
+
+
+@router.post(
+    "/{agent_id}/{version}/reject",
+)
+def reject_promotion(
+    agent_id: str,
+    version: int,
+    request: RejectionRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Human rejection gate.
+
+    A rejected candidate remains inactive.
+    """
+
+    registry = PromptRegistry(db)
+
+    try:
+        prompt = registry.reject_prompt(
+            agent_id=agent_id,
+            candidate_version=version,
+            rejected_by=request.rejected_by,
+            reason=request.reason,
+        )
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        "status": "rejected",
+        "message": (
+            f"Prompt version {version} "
+            "has been rejected."
+        ),
+        "agent_id": str(agent_id),
+        "version": prompt.version,
+        "approval_status": prompt.approval_status,
+        "approved_by": prompt.approved_by,
+        "active": prompt.active,
+        "reason": prompt.approval_reason,
+    }
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\api\improvement.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\api\prompts.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\api\routes.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\db\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\db\database.py
+============================================================
+import os
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://postgres:postgres@localhost:5433/prompt_registry",
+)
+
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+)
+
+SessionLocal = sessionmaker(
+    autocommit=False,
+    autoflush=False,
+    bind=engine,
+)
+
+Base = declarative_base()
+
+
+def get_db():
+    db = SessionLocal()
+
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\db\models.py
+============================================================
+import uuid
+from datetime import datetime
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Index,
+)
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.db.database import Base
+
+
+class Agent(Base):
+    __tablename__ = "agents"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    name: Mapped[str] = mapped_column(
+        String(100),
+        unique=True,
+        nullable=False,
+    )
+
+    description: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=datetime.utcnow,
+        nullable=False,
+    )
+
+    prompt_versions = relationship(
+        "PromptVersion",
+        back_populates="agent",
+        cascade="all, delete-orphan",
+    )
+
+
+class PromptVersion(Base):
+    __tablename__ = "prompt_versions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+
+    prompt_text: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+
+    # ---------------------------------------------------------
+    # PRODUCTION STATE
+    # ---------------------------------------------------------
+
+    active: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        nullable=False,
+    )
+
+    # ---------------------------------------------------------
+    # EVALUATION SCORES
+    # ---------------------------------------------------------
+
+    overall_score: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
+    faithfulness_score: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
+    relevancy_score: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
+    correctness_score: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
+    # ---------------------------------------------------------
+    # VERSION LINEAGE
+    # ---------------------------------------------------------
+
+    parent_version: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    change_reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    # ---------------------------------------------------------
+    # CREATION / PROMOTION
+    # ---------------------------------------------------------
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=datetime.utcnow,
+        nullable=False,
+    )
+
+    promoted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    # ---------------------------------------------------------
+    # HUMAN APPROVAL / HITL
+    # ---------------------------------------------------------
+
+    approval_status: Mapped[str] = mapped_column(
+        String(30),
+        default="none",
+        nullable=False,
+    )
+
+    approval_reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    approved_by: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    approval_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    approval_decided_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+
+    agent = relationship(
+        "Agent",
+        back_populates="prompt_versions",
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_id",
+            "version",
+            name="uq_agent_prompt_version",
+        ),
+        Index(
+            "idx_prompt_versions_agent",
+            "agent_id",
+        ),
+        Index(
+            "idx_prompt_versions_approval_status",
+            "approval_status",
+        ),
+    )
+
+
+class PromptChangelog(Base):
+    __tablename__ = "prompt_changelog"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+
+    agent_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("agents.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+    from_version: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+
+    to_version: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+
+    action: Mapped[str] = mapped_column(
+        String(50),
+        nullable=False,
+    )
+
+    reason: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+
+    before_score: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
+    after_score: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
+    improvement_margin: Mapped[float | None] = mapped_column(
+        Float,
+        nullable=True,
+    )
+
+    approved_by: Mapped[str | None] = mapped_column(
+        String(255),
+        nullable=True,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=datetime.utcnow,
+        nullable=False,
+    )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\db\repositories.py
+============================================================
+from datetime import datetime
+
+from sqlalchemy import select, update
+from sqlalchemy.orm import Session
+
+from app.db.models import (
+    Agent,
+    PromptChangelog,
+    PromptVersion,
+)
+
+from app.evaluation.models import EvaluationSummary
+
+from app.promotion.decision import evaluate_promotion
+
+from app.promotion.models import (
+    PromotionDecision,
+    PromotionPolicy,
+)
+
+
+class PromptRegistry:
+    """
+    Repository for versioned prompt management.
+
+    Responsibilities:
+
+    - Agent management
+    - Prompt version management
+    - Day 88 promotion evaluation
+    - Day 89 human approval workflow
+    - Production promotion
+    - Rollback
+    - Promotion changelog
+    """
+
+    def __init__(self, db: Session):
+        self.db = db
+
+    # =========================================================
+    # AGENTS
+    # =========================================================
+
+    def create_agent(
+        self,
+        name: str,
+        description: str | None = None,
+    ) -> Agent:
+
+        agent = Agent(
+            name=name,
+            description=description,
+        )
+
+        self.db.add(agent)
+        self.db.commit()
+        self.db.refresh(agent)
+
+        return agent
+
+    def get_agent(
+        self,
+        name: str,
+    ) -> Agent | None:
+
+        statement = select(Agent).where(
+            Agent.name == name
+        )
+
+        return self.db.scalar(statement)
+
+    # =========================================================
+    # PROMPT VERSIONS
+    # =========================================================
+
+    def create_prompt_version(
+        self,
+        agent_id,
+        prompt_text: str,
+        change_reason: str | None = None,
+        parent_version: int | None = None,
+        overall_score: float | None = None,
+        faithfulness_score: float | None = None,
+        relevancy_score: float | None = None,
+        correctness_score: float | None = None,
+    ) -> PromptVersion:
+
+        statement = (
+            select(PromptVersion.version)
+            .where(
+                PromptVersion.agent_id == agent_id
+            )
+            .order_by(
+                PromptVersion.version.desc()
+            )
+        )
+
+        latest_version = self.db.scalar(statement)
+
+        next_version = (
+            latest_version + 1
+            if latest_version is not None
+            else 1
+        )
+
+        prompt = PromptVersion(
+            agent_id=agent_id,
+            version=next_version,
+            prompt_text=prompt_text,
+            active=False,
+
+            # Day 89 HITL state
+            approval_status="none",
+
+            parent_version=parent_version,
+            change_reason=change_reason,
+
+            overall_score=overall_score,
+            faithfulness_score=faithfulness_score,
+            relevancy_score=relevancy_score,
+            correctness_score=correctness_score,
+        )
+
+        self.db.add(prompt)
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        return prompt
+
+    def get_prompt(
+        self,
+        agent_id,
+        version: int,
+    ) -> PromptVersion | None:
+
+        statement = select(PromptVersion).where(
+            PromptVersion.agent_id == agent_id,
+            PromptVersion.version == version,
+        )
+
+        return self.db.scalar(statement)
+
+    def get_active_prompt(
+        self,
+        agent_id,
+    ) -> PromptVersion | None:
+
+        statement = select(PromptVersion).where(
+            PromptVersion.agent_id == agent_id,
+            PromptVersion.active.is_(True),
+        )
+
+        return self.db.scalar(statement)
+
+    def list_versions(
+        self,
+        agent_id,
+    ) -> list[PromptVersion]:
+
+        statement = (
+            select(PromptVersion)
+            .where(
+                PromptVersion.agent_id == agent_id
+            )
+            .order_by(
+                PromptVersion.version.desc()
+            )
+        )
+
+        return list(
+            self.db.scalars(statement).all()
+        )
+
+    # =========================================================
+    # DAY 88 â€” PROMOTION DECISION
+    # =========================================================
+
+    def evaluate_candidate(
+        self,
+        agent_id,
+        candidate_version: int,
+        candidate_evaluation: EvaluationSummary,
+        policy: PromotionPolicy | None = None,
+    ) -> PromotionDecision:
+        """
+        Compare a candidate against the active baseline.
+
+        This method ONLY evaluates the candidate.
+
+        It does NOT:
+
+        - request human approval
+        - activate the prompt
+        - modify production
+
+        Day 88 rules are enforced by evaluate_promotion().
+        """
+
+        baseline_prompt = self.get_active_prompt(
+            agent_id
+        )
+
+        if baseline_prompt is None:
+            raise ValueError(
+                "Cannot evaluate candidate promotion "
+                "because no active baseline prompt exists."
+            )
+
+        candidate_prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if candidate_prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if candidate_prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if policy is None:
+            policy = PromotionPolicy()
+
+        # -----------------------------------------------------
+        # Baseline must have complete evaluation data.
+        # -----------------------------------------------------
+
+        if (
+            baseline_prompt.overall_score is None
+            or baseline_prompt.faithfulness_score is None
+            or baseline_prompt.relevancy_score is None
+            or baseline_prompt.correctness_score is None
+        ):
+            raise ValueError(
+                "Active baseline prompt does not have "
+                "complete evaluation scores."
+            )
+
+        baseline_evaluation = EvaluationSummary(
+            total_cases=0,
+            passed_cases=0,
+            failed_cases=0,
+            overall_score=baseline_prompt.overall_score,
+            faithfulness_score=(
+                baseline_prompt.faithfulness_score
+            ),
+            relevancy_score=(
+                baseline_prompt.relevancy_score
+            ),
+            correctness_score=(
+                baseline_prompt.correctness_score
+            ),
+        )
+
+        return evaluate_promotion(
+            baseline=baseline_evaluation,
+            candidate=candidate_evaluation,
+            policy=policy,
+        )
+
+    # =========================================================
+    # DAY 89 â€” REQUEST HUMAN APPROVAL
+    # =========================================================
+
+    def request_approval(
+        self,
+        agent_id,
+        candidate_version: int,
+        decision: PromotionDecision,
+    ) -> PromptVersion:
+        """
+        Put a Day-88-approved candidate into the HITL queue.
+
+        The prompt remains inactive.
+
+        State transition:
+
+            none
+              â†“
+            pending
+
+        Production is NOT modified.
+        """
+
+        if not decision.promote:
+            raise ValueError(
+                "Cannot request human approval for a "
+                "candidate that failed the promotion policy."
+            )
+
+        prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if prompt.approval_status == "pending":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "already has a pending approval request."
+            )
+
+        if prompt.approval_status == "approved":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "has already been approved."
+            )
+
+        now = datetime.utcnow()
+
+        prompt.approval_status = "pending"
+        prompt.approval_reason = decision.reason
+        prompt.approval_requested_at = now
+        prompt.approval_decided_at = None
+        prompt.approved_by = None
+
+        changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=prompt.parent_version,
+            to_version=candidate_version,
+            action="approval_requested",
+            reason=decision.reason,
+            before_score=decision.baseline_score,
+            after_score=decision.candidate_score,
+            improvement_margin=decision.improvement_margin,
+            approved_by=None,
+        )
+
+        self.db.add(changelog)
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        return prompt
+
+    # =========================================================
+    # DAY 89 â€” HUMAN APPROVAL
+    # =========================================================
+
+    def approve_prompt(
+        self,
+        agent_id,
+        candidate_version: int,
+        approved_by: str,
+        reason: str | None = None,
+    ) -> PromptVersion:
+        """
+        Record explicit human approval.
+
+        IMPORTANT:
+
+        Approval is recorded first.
+
+        Only after the database confirms the candidate is
+        approved does this method call promote_prompt().
+
+        This guarantees that promote_prompt() itself remains
+        protected by the approval gate.
+        """
+
+        if not approved_by or not approved_by.strip():
+            raise ValueError(
+                "approved_by is required for human approval."
+            )
+
+        prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if prompt.approval_status != "pending":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                f"cannot be approved because its approval "
+                f"status is '{prompt.approval_status}'. "
+                "Only pending promotions can be approved."
+            )
+
+        now = datetime.utcnow()
+
+        prompt.approval_status = "approved"
+        prompt.approved_by = approved_by
+
+        prompt.approval_reason = (
+            reason
+            if reason is not None
+            else prompt.approval_reason
+        )
+
+        prompt.approval_decided_at = now
+
+        # -----------------------------------------------------
+        # Record approval before promotion.
+        # -----------------------------------------------------
+
+        approval_changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=prompt.parent_version,
+            to_version=candidate_version,
+            action="approval_granted",
+            reason=(
+                reason
+                if reason is not None
+                else "Human approval granted."
+            ),
+            before_score=None,
+            after_score=prompt.overall_score,
+            improvement_margin=None,
+            approved_by=approved_by,
+        )
+
+        self.db.add(approval_changelog)
+
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        # -----------------------------------------------------
+        # Only now is production promotion allowed.
+        # -----------------------------------------------------
+
+        return self.promote_prompt(
+            agent_id=agent_id,
+            version=candidate_version,
+            reason=(
+                reason
+                if reason is not None
+                else "Human approval granted."
+            ),
+            approved_by=approved_by,
+        )
+
+    # =========================================================
+    # DAY 89 â€” HUMAN REJECTION
+    # =========================================================
+
+    def reject_prompt(
+        self,
+        agent_id,
+        candidate_version: int,
+        rejected_by: str,
+        reason: str,
+    ) -> PromptVersion:
+        """
+        Reject a pending promotion.
+
+        Rejected prompts remain inactive.
+        """
+
+        if not rejected_by or not rejected_by.strip():
+            raise ValueError(
+                "rejected_by is required for rejection."
+            )
+
+        if not reason or not reason.strip():
+            raise ValueError(
+                "A rejection reason is required."
+            )
+
+        prompt = self.get_prompt(
+            agent_id,
+            candidate_version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "does not exist."
+            )
+
+        if prompt.active:
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                "is already active."
+            )
+
+        if prompt.approval_status != "pending":
+            raise ValueError(
+                f"Prompt version {candidate_version} "
+                f"cannot be rejected because its approval "
+                f"status is '{prompt.approval_status}'. "
+                "Only pending promotions can be rejected."
+            )
+
+        now = datetime.utcnow()
+
+        prompt.approval_status = "rejected"
+        prompt.approved_by = rejected_by
+        prompt.approval_reason = reason
+        prompt.approval_decided_at = now
+        prompt.active = False
+
+        changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=prompt.parent_version,
+            to_version=candidate_version,
+            action="approval_rejected",
+            reason=reason,
+            before_score=None,
+            after_score=prompt.overall_score,
+            improvement_margin=None,
+            approved_by=rejected_by,
+        )
+
+        self.db.add(changelog)
+
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        return prompt
+
+    # =========================================================
+    # DAY 89 â€” PROMOTION GATE
+    # =========================================================
+
+    def promote_prompt(
+        self,
+        agent_id,
+        version: int,
+        reason: str,
+        approved_by: str | None = None,
+    ) -> PromptVersion:
+        """
+        Activate a prompt in production.
+
+        HARD SAFETY RULE:
+
+        A prompt can NEVER be promoted unless:
+
+            approval_status == "approved"
+
+        This protects production even if another piece of
+        application code accidentally calls promote_prompt()
+        directly.
+        """
+
+        prompt = self.get_prompt(
+            agent_id,
+            version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {version} does not exist."
+            )
+
+        # -----------------------------------------------------
+        # HARD HUMAN APPROVAL GATE
+        # -----------------------------------------------------
+
+        if not prompt.active:
+
+            if prompt.approval_status != "approved":
+                raise PermissionError(
+                    f"Prompt version {version} cannot be "
+                    "promoted because explicit human approval "
+                    "has not been granted."
+                )
+
+            if not prompt.approved_by:
+                raise PermissionError(
+                    f"Prompt version {version} is marked "
+                    "approved but has no approver."
+                )
+
+        # -----------------------------------------------------
+        # Current production baseline
+        # -----------------------------------------------------
+
+        current = self.get_active_prompt(
+            agent_id
+        )
+
+        from_version = (
+            current.version
+            if current is not None
+            else None
+        )
+
+        before_score = (
+            current.overall_score
+            if current is not None
+            else None
+        )
+
+        # -----------------------------------------------------
+        # Deactivate current production prompt.
+        # -----------------------------------------------------
+
+        self.db.execute(
+            update(PromptVersion)
+            .where(
+                PromptVersion.agent_id == agent_id
+            )
+            .values(active=False)
+        )
+
+        # -----------------------------------------------------
+        # Activate approved prompt.
+        # -----------------------------------------------------
+
+        prompt.active = True
+        prompt.promoted_at = datetime.utcnow()
+
+        after_score = prompt.overall_score
+
+        improvement_margin = None
+
+        if (
+            before_score is not None
+            and after_score is not None
+        ):
+            improvement_margin = (
+                after_score - before_score
+            )
+
+        changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=from_version,
+            to_version=version,
+            action="promotion",
+            reason=reason,
+            before_score=before_score,
+            after_score=after_score,
+            improvement_margin=improvement_margin,
+            approved_by=(
+                approved_by
+                if approved_by is not None
+                else prompt.approved_by
+            ),
+        )
+
+        self.db.add(changelog)
+
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        return prompt
+
+    # =========================================================
+    # DAY 89 â€” EVALUATE + REQUEST APPROVAL
+    # =========================================================
+
+    def promote_if_approved(
+        self,
+        agent_id,
+        candidate_version: int,
+        candidate_evaluation: EvaluationSummary,
+        policy: PromotionPolicy | None = None,
+    ) -> tuple[
+        PromotionDecision,
+        PromptVersion | None,
+    ]:
+        """
+        Day 89 HITL entry point.
+
+        Despite the historical method name
+        'promote_if_approved', this method DOES NOT promote.
+
+        It:
+
+        1. Evaluates candidate using Day 88 policy.
+        2. Rejects candidates that fail.
+        3. Creates a human approval request for candidates
+           that pass.
+        4. Leaves the candidate inactive.
+
+        Human approval must subsequently call:
+
+            approve_prompt()
+
+        or:
+
+            reject_prompt()
+        """
+
+        decision = self.evaluate_candidate(
+            agent_id=agent_id,
+            candidate_version=candidate_version,
+            candidate_evaluation=candidate_evaluation,
+            policy=policy,
+        )
+
+        # -----------------------------------------------------
+        # Day 88 policy failed.
+        # -----------------------------------------------------
+
+        if not decision.promote:
+            return decision, None
+
+        # -----------------------------------------------------
+        # Day 88 policy passed.
+        #
+        # Day 89 now requires human approval.
+        # -----------------------------------------------------
+
+        pending_prompt = self.request_approval(
+            agent_id=agent_id,
+            candidate_version=candidate_version,
+            decision=decision,
+        )
+
+        return decision, pending_prompt
+
+    # =========================================================
+    # ROLLBACK
+    # =========================================================
+
+    def rollback(
+        self,
+        agent_id,
+        version: int,
+        reason: str,
+        approved_by: str | None = None,
+    ) -> PromptVersion:
+        """
+        Roll back to a previous prompt version.
+
+        Rollback is intentionally separate from normal
+        candidate promotion.
+
+        This is an operational recovery mechanism rather than
+        an automatic improvement promotion.
+        """
+
+        prompt = self.get_prompt(
+            agent_id,
+            version,
+        )
+
+        if prompt is None:
+            raise ValueError(
+                f"Prompt version {version} does not exist."
+            )
+
+        current = self.get_active_prompt(
+            agent_id
+        )
+
+        from_version = (
+            current.version
+            if current is not None
+            else None
+        )
+
+        before_score = (
+            current.overall_score
+            if current is not None
+            else None
+        )
+
+        self.db.execute(
+            update(PromptVersion)
+            .where(
+                PromptVersion.agent_id == agent_id
+            )
+            .values(active=False)
+        )
+
+        prompt.active = True
+        prompt.promoted_at = datetime.utcnow()
+
+        changelog = PromptChangelog(
+            agent_id=agent_id,
+            from_version=from_version,
+            to_version=version,
+            action="rollback",
+            reason=reason,
+            before_score=before_score,
+            after_score=prompt.overall_score,
+            approved_by=approved_by,
+        )
+
+        self.db.add(changelog)
+
+        self.db.commit()
+        self.db.refresh(prompt)
+
+        return prompt
+
+    # =========================================================
+    # CHANGELOG
+    # =========================================================
+
+    def get_changelog(
+        self,
+        agent_id,
+    ) -> list[PromptChangelog]:
+
+        statement = (
+            select(PromptChangelog)
+            .where(
+                PromptChangelog.agent_id == agent_id
+            )
+            .order_by(
+                PromptChangelog.created_at.desc()
+            )
+        )
+
+        return list(
+            self.db.scalars(statement).all()
+        )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\db\tournament_repository.py
+============================================================
+from sqlalchemy import text
+
+
+class TournamentRepository:
+
+    def __init__(self, db):
+        self.db = db
+
+    def save_tournament(
+        self,
+        tournament,
+    ):
+        result = self.db.execute(
+            text(
+                """
+                INSERT INTO tournaments (
+                    baseline_version,
+                    candidate_version,
+                    total_cases,
+
+                    baseline_score,
+                    candidate_score,
+
+                    baseline_faithfulness_score,
+                    candidate_faithfulness_score,
+
+                    baseline_relevancy_score,
+                    candidate_relevancy_score,
+
+                    baseline_correctness_score,
+                    candidate_correctness_score
+                )
+                VALUES (
+                    :baseline_version,
+                    :candidate_version,
+                    :total_cases,
+
+                    :baseline_score,
+                    :candidate_score,
+
+                    :baseline_faithfulness,
+                    :candidate_faithfulness,
+
+                    :baseline_relevancy,
+                    :candidate_relevancy,
+
+                    :baseline_correctness,
+                    :candidate_correctness
+                )
+                RETURNING id
+                """
+            ),
+            {
+                "baseline_version": (
+                    tournament.baseline_version
+                ),
+                "candidate_version": (
+                    tournament.candidate_version
+                ),
+                "total_cases": (
+                    tournament.baseline.total_cases
+                ),
+
+                "baseline_score": (
+                    tournament.baseline.overall_score
+                ),
+                "candidate_score": (
+                    tournament.candidate.overall_score
+                ),
+
+                "baseline_faithfulness": (
+                    tournament.baseline.faithfulness_score
+                ),
+                "candidate_faithfulness": (
+                    tournament.candidate.faithfulness_score
+                ),
+
+                "baseline_relevancy": (
+                    tournament.baseline.relevancy_score
+                ),
+                "candidate_relevancy": (
+                    tournament.candidate.relevancy_score
+                ),
+
+                "baseline_correctness": (
+                    tournament.baseline.correctness_score
+                ),
+                "candidate_correctness": (
+                    tournament.candidate.correctness_score
+                ),
+            },
+        )
+
+        tournament_id = result.scalar_one()
+
+        self._save_case_results(
+            tournament_id,
+            tournament.baseline_version,
+            tournament.baseline.results,
+        )
+
+        self._save_case_results(
+            tournament_id,
+            tournament.candidate_version,
+            tournament.candidate.results,
+        )
+
+        self.db.commit()
+
+        return tournament_id
+
+    def _save_case_results(
+        self,
+        tournament_id,
+        prompt_version,
+        results,
+    ):
+        for result in results:
+
+            self.db.execute(
+                text(
+                    """
+                    INSERT INTO tournament_case_results (
+                        tournament_id,
+                        prompt_version,
+                        case_id,
+                        passed,
+                        score,
+                        faithfulness_score,
+                        relevancy_score,
+                        correctness_score,
+                        actual_answer,
+                        expected_answer,
+                        failure_reason
+                    )
+                    VALUES (
+                        :tournament_id,
+                        :prompt_version,
+                        :case_id,
+                        :passed,
+                        :score,
+                        :faithfulness,
+                        :relevancy,
+                        :correctness,
+                        :actual_answer,
+                        :expected_answer,
+                        :failure_reason
+                    )
+                    """
+                ),
+                {
+                    "tournament_id": tournament_id,
+                    "prompt_version": prompt_version,
+                    "case_id": result.case_id,
+                    "passed": result.passed,
+                    "score": result.score,
+                    "faithfulness": (
+                        result.faithfulness_score
+                    ),
+                    "relevancy": (
+                        result.relevancy_score
+                    ),
+                    "correctness": (
+                        result.correctness_score
+                    ),
+                    "actual_answer": (
+                        result.actual_answer
+                    ),
+                    "expected_answer": (
+                        result.expected_answer
+                    ),
+                    "failure_reason": (
+                        result.failure_reason
+                    ),
+                },
+            )
+            
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\evaluation\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\evaluation\models.py
+============================================================
+from dataclasses import dataclass, field
+from typing import Optional
+
+
+@dataclass
+class EvaluationCase:
+    case_id: str
+    question: str
+    expected_answer: str
+    context: str = ""
+
+
+@dataclass
+class CaseResult:
+    case_id: str
+    passed: bool
+    score: float
+
+    faithfulness_score: float = 0.0
+    relevancy_score: float = 0.0
+    correctness_score: float = 0.0
+
+    actual_answer: str = ""
+    expected_answer: str = ""
+    failure_reason: Optional[str] = None
+
+
+@dataclass
+class EvaluationSummary:
+    total_cases: int
+    passed_cases: int
+    failed_cases: int
+
+    overall_score: float
+
+    faithfulness_score: float
+    relevancy_score: float
+    correctness_score: float
+
+    results: list[CaseResult] = field(default_factory=list)
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\evaluation\regression.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\evaluation\runner.py
+============================================================
+from collections.abc import Callable
+
+from app.evaluation.models import (
+    CaseResult,
+    EvaluationCase,
+    EvaluationSummary,
+)
+from app.evaluation.scoring import (
+    calculate_summary,
+)
+
+
+class EvaluationRunner:
+    """
+    Runs a prompt against the complete regression suite.
+
+    The runner is responsible only for evaluating a single
+    prompt and producing an EvaluationSummary.
+
+    Promotion decisions are handled separately by the
+    promotion decision engine.
+    """
+
+    def __init__(
+        self,
+        answer_generator: Callable[
+            [str, str],
+            str,
+        ],
+    ):
+        self.answer_generator = answer_generator
+
+    def run(
+        self,
+        prompt: str,
+        cases: list[EvaluationCase],
+    ) -> EvaluationSummary:
+        """
+        Evaluate a prompt against all regression cases.
+
+        Returns:
+            EvaluationSummary containing overall and
+            sub-metric scores.
+        """
+
+        results: list[CaseResult] = []
+
+        for case in cases:
+            actual_answer = self.answer_generator(
+                prompt,
+                case.question,
+            )
+
+            result = self._evaluate_case(
+                case,
+                actual_answer,
+            )
+
+            results.append(result)
+
+        return calculate_summary(results)
+
+    @staticmethod
+    def _evaluate_case(
+        case: EvaluationCase,
+        actual_answer: str,
+    ) -> CaseResult:
+        """
+        Evaluate a single test case.
+
+        Current evaluation strategy:
+        - Case passes when the expected answer is contained
+          in the generated answer, or vice versa.
+        - The same pass/fail score is currently used for
+          faithfulness, relevancy, and correctness.
+        """
+
+        expected = case.expected_answer.lower()
+        actual = actual_answer.lower()
+
+        passed = (
+            expected in actual
+            or actual in expected
+        )
+
+        score = 1.0 if passed else 0.0
+
+        return CaseResult(
+            case_id=case.case_id,
+            passed=passed,
+            score=score,
+            faithfulness_score=score,
+            relevancy_score=score,
+            correctness_score=score,
+            actual_answer=actual_answer,
+            expected_answer=case.expected_answer,
+            failure_reason=(
+                None
+                if passed
+                else (
+                    "Expected answer was not "
+                    "supported by the generated answer."
+                )
+            ),
+        )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\evaluation\scoring.py
+============================================================
+from app.evaluation.models import CaseResult, EvaluationSummary
+
+
+def calculate_summary(
+    results: list[CaseResult],
+) -> EvaluationSummary:
+
+    if not results:
+        raise ValueError(
+            "Cannot calculate evaluation summary "
+            "without results."
+        )
+
+    total = len(results)
+
+    passed = sum(
+        1
+        for result in results
+        if result.passed
+    )
+
+    failed = total - passed
+
+    overall_score = sum(
+        result.score
+        for result in results
+    ) / total
+
+    faithfulness = sum(
+        result.faithfulness_score
+        for result in results
+    ) / total
+
+    relevancy = sum(
+        result.relevancy_score
+        for result in results
+    ) / total
+
+    correctness = sum(
+        result.correctness_score
+        for result in results
+    ) / total
+
+    return EvaluationSummary(
+        total_cases=total,
+        passed_cases=passed,
+        failed_cases=failed,
+        overall_score=round(
+            overall_score,
+            4,
+        ),
+        faithfulness_score=round(
+            faithfulness,
+            4,
+        ),
+        relevancy_score=round(
+            relevancy,
+            4,
+        ),
+        correctness_score=round(
+            correctness,
+            4,
+        ),
+        results=results,
+    )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\candidate_generator.py
+============================================================
+import json
+
+from app.llm.client import LLMClient
+from app.schemas.candidate import (
+    FailureCase,
+    PromptCandidate,
+)
+
+
+class CandidateGenerator:
+    """
+    Generates targeted prompt candidates based on
+    specific evaluation failures.
+    """
+
+    def __init__(
+        self,
+        llm_client: LLMClient,
+    ):
+        self.llm = llm_client
+
+    def generate(
+        self,
+        current_prompt: str,
+        failures: list[FailureCase],
+    ) -> PromptCandidate:
+
+        if not failures:
+            raise ValueError(
+                "Cannot generate a candidate "
+                "without evaluation failures."
+            )
+
+        failure_payload = [
+            {
+                "case_id": failure.case_id,
+                "input": failure.input,
+                "expected": failure.expected,
+                "actual": failure.actual,
+                "failure_reason": (
+                    failure.failure_reason
+                ),
+                "metric": failure.metric,
+            }
+            for failure in failures
+        ]
+
+        system_prompt = """
+You are a prompt optimization engineer.
+
+Your task is to improve an existing production
+prompt based ONLY on concrete evaluation failures.
+
+Rules:
+
+1. Do not make random stylistic changes.
+2. Preserve behavior that is already working.
+3. Target the supplied failures specifically.
+4. Do not invent evaluation results.
+5. Do not remove useful instructions without evidence.
+6. Produce a complete replacement prompt.
+7. Explain why the changes should address the failures.
+
+Return valid JSON with exactly these fields:
+
+{
+  "prompt_text": "...",
+  "rationale": "...",
+  "targeted_failures": ["case_id"],
+  "expected_improvements": ["..."]
+}
+"""
+
+        user_prompt = f"""
+CURRENT PRODUCTION PROMPT:
+
+{current_prompt}
+
+
+FAILING EVALUATION CASES:
+
+{json.dumps(
+    failure_payload,
+    indent=2
+)}
+
+
+Generate a targeted revision of the current
+production prompt.
+"""
+
+        raw_response = self.llm.generate(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+
+        try:
+            data = json.loads(
+                raw_response
+            )
+
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                "LLM returned invalid JSON."
+            ) from exc
+
+        return PromptCandidate(
+            **data
+        )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\comparator.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\failure_analyzer.py
+============================================================
+from collections import Counter
+
+from app.schemas.candidate import FailureCase
+
+
+class FailureAnalyzer:
+    """
+    Analyzes failed evaluation cases and identifies
+    recurring failure patterns.
+    """
+
+    def analyze(
+        self,
+        failures: list[FailureCase],
+    ) -> dict:
+
+        if not failures:
+            return {
+                "total_failures": 0,
+                "metric_distribution": {},
+                "failure_summary": [],
+            }
+
+        metric_counts = Counter(
+            failure.metric
+            for failure in failures
+            if failure.metric
+        )
+
+        failure_summary = []
+
+        for failure in failures:
+            failure_summary.append(
+                {
+                    "case_id": failure.case_id,
+                    "metric": failure.metric,
+                    "failure_reason": (
+                        failure.failure_reason
+                    ),
+                }
+            )
+
+        return {
+            "total_failures": len(failures),
+            "metric_distribution": dict(
+                metric_counts
+            ),
+            "failure_summary": failure_summary,
+        }
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\loop.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\promotion.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\rollback.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\improvement\tournament.py
+============================================================
+from dataclasses import dataclass
+
+from app.evaluation.models import EvaluationSummary
+from app.evaluation.runner import EvaluationRunner
+
+
+@dataclass
+class TournamentResult:
+    """
+    Result of comparing a baseline prompt against
+    a candidate prompt on the same evaluation suite.
+    """
+
+    baseline_version: int
+    candidate_version: int
+
+    baseline: EvaluationSummary
+    candidate: EvaluationSummary
+
+    @property
+    def score_delta(self) -> float:
+        """
+        Difference between candidate and baseline
+        overall scores.
+
+        Positive  -> candidate improved
+        Zero      -> no change
+        Negative  -> candidate regressed
+        """
+
+        return round(
+            self.candidate.overall_score
+            - self.baseline.overall_score,
+            4,
+        )
+
+
+class TournamentRunner:
+    """
+    Runs a fair prompt tournament.
+
+    The baseline and candidate are evaluated against
+    the exact same regression cases.
+
+    Production tournaments use 30 cases by default.
+    A smaller case count can be explicitly configured
+    for unit tests.
+    """
+
+    DEFAULT_CASE_COUNT = 30
+
+    def __init__(
+        self,
+        evaluation_runner: EvaluationRunner,
+        required_case_count: int = DEFAULT_CASE_COUNT,
+    ):
+        if required_case_count <= 0:
+            raise ValueError(
+                "required_case_count must be greater than 0."
+            )
+
+        self.evaluation_runner = evaluation_runner
+        self.required_case_count = required_case_count
+
+    def run(
+        self,
+        baseline_version: int,
+        baseline_prompt: str,
+        candidate_version: int,
+        candidate_prompt: str,
+        cases,
+    ) -> TournamentResult:
+        """
+        Evaluate baseline and candidate against the same
+        regression suite.
+
+        Both prompts receive exactly the same cases so that
+        their scores are directly comparable.
+        """
+
+        if len(cases) != self.required_case_count:
+            raise ValueError(
+                "Tournament requires exactly "
+                f"{self.required_case_count} regression cases; "
+                f"received {len(cases)}."
+            )
+
+        # -----------------------------------------------------
+        # 1. Evaluate production baseline
+        # -----------------------------------------------------
+
+        baseline_result = self.evaluation_runner.run(
+            prompt=baseline_prompt,
+            cases=cases,
+        )
+
+        # -----------------------------------------------------
+        # 2. Evaluate candidate
+        # -----------------------------------------------------
+
+        candidate_result = self.evaluation_runner.run(
+            prompt=candidate_prompt,
+            cases=cases,
+        )
+
+        # -----------------------------------------------------
+        # 3. Return comparable tournament result
+        # -----------------------------------------------------
+
+        return TournamentResult(
+            baseline_version=baseline_version,
+            candidate_version=candidate_version,
+            baseline=baseline_result,
+            candidate=candidate_result,
+        )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\promotion\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\promotion\decision.py
+============================================================
+from app.evaluation.models import EvaluationSummary
+
+from app.promotion.models import (
+    PromotionDecision,
+    PromotionPolicy,
+)
+
+
+def evaluate_promotion(
+    baseline: EvaluationSummary,
+    candidate: EvaluationSummary,
+    policy: PromotionPolicy,
+) -> PromotionDecision:
+    """
+    Compare a candidate evaluation against the baseline.
+
+    Promotion is allowed only when:
+
+    1. Candidate beats the baseline by at least the
+       configured improvement margin.
+    2. No individual sub-metric regresses.
+    """
+
+    improvement_margin = (
+        candidate.overall_score
+        - baseline.overall_score
+    )
+
+    regressions: dict[str, float] = {}
+
+    metrics = {
+        "faithfulness_score": (
+            baseline.faithfulness_score,
+            candidate.faithfulness_score,
+        ),
+        "relevancy_score": (
+            baseline.relevancy_score,
+            candidate.relevancy_score,
+        ),
+        "correctness_score": (
+            baseline.correctness_score,
+            candidate.correctness_score,
+        ),
+    }
+
+    for metric_name, (
+        baseline_value,
+        candidate_value,
+    ) in metrics.items():
+
+        if candidate_value < baseline_value:
+            regressions[metric_name] = (
+                candidate_value - baseline_value
+            )
+
+    margin_met = (
+        improvement_margin
+        >= policy.min_improvement_margin
+    )
+
+    no_regressions = len(regressions) == 0
+
+    promote = margin_met and no_regressions
+
+    if promote:
+        reason = (
+            "Candidate beats the baseline by the required "
+            "improvement margin and has no sub-metric "
+            "regressions."
+        )
+
+    elif not margin_met and regressions:
+        reason = (
+            "Candidate does not meet the required "
+            "improvement margin and has sub-metric "
+            "regressions."
+        )
+
+    elif not margin_met:
+        reason = (
+            "Candidate does not meet the required "
+            f"improvement margin of "
+            f"{policy.min_improvement_margin:.4f}."
+        )
+
+    else:
+        reason = (
+            "Candidate has one or more sub-metric "
+            "regressions."
+        )
+
+    return PromotionDecision(
+        promote=promote,
+        baseline_score=baseline.overall_score,
+        candidate_score=candidate.overall_score,
+        improvement_margin=improvement_margin,
+        regressions=regressions,
+        reason=reason,
+    )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\app\promotion\models.py
+============================================================
+from dataclasses import dataclass, field
+
+
+@dataclass
+class PromotionPolicy:
+    """
+    Defines the rules a candidate prompt must satisfy
+    before it can be promoted.
+    """
+
+    min_improvement_margin: float = 0.05
+
+
+@dataclass
+class PromotionDecision:
+    """
+    Result of comparing a candidate prompt against
+    the current baseline prompt.
+    """
+
+    promote: bool
+
+    baseline_score: float
+    candidate_score: float
+    improvement_margin: float
+
+    regressions: dict[str, float] = field(
+        default_factory=dict
+    )
+
+    reason: str = ""
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\fixtures\prompts.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\integration\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\integration\test_database.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\integration\test_evaluation_pipeline.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\integration\test_improvement_loop.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\integration\test_tournament_persistence.py
+============================================================
+from app.db.database import SessionLocal
+from app.db.tournament_repository import (
+    TournamentRepository,
+)
+from app.evaluation.models import EvaluationCase
+from app.evaluation.runner import EvaluationRunner
+from app.improvement.tournament import TournamentRunner
+
+
+def fake_answer_generator(
+    prompt: str,
+    question: str,
+) -> str:
+
+    return "The expected answer is correct."
+
+
+def test_tournament_persistence():
+
+    cases = [
+        EvaluationCase(
+            case_id=f"case_{i:02d}",
+            question=f"Question {i}",
+            expected_answer=(
+                "The expected answer is correct."
+            ),
+        )
+        for i in range(1, 31)
+    ]
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    tournament_runner = TournamentRunner(
+        evaluation_runner=evaluator,
+    )
+
+    tournament = tournament_runner.run(
+        baseline_version=1,
+        baseline_prompt="Production prompt",
+        candidate_version=2,
+        candidate_prompt="Candidate prompt",
+        cases=cases,
+    )
+
+    assert tournament.baseline.total_cases == 30
+    assert tournament.candidate.total_cases == 30
+
+    db = SessionLocal()
+
+    try:
+        repository = TournamentRepository(db)
+
+        tournament_id = repository.save_tournament(
+            tournament
+        )
+
+        assert tournament_id is not None
+
+    finally:
+        db.close()
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\__init__.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\test_candidate_generator.py
+============================================================
+from app.improvement.candidate_generator import (
+    CandidateGenerator,
+)
+from app.schemas.candidate import FailureCase
+
+
+class FakeLLM:
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+
+        return """
+{
+    "prompt_text": "You are a Knowledge Graph RAG agent. Always ground your answers in retrieved evidence.",
+    "rationale": "The candidate adds explicit grounding instructions because the supplied failures show unsupported answers.",
+    "targeted_failures": ["case_17", "case_23"],
+    "expected_improvements": [
+        "Improve retrieval grounding",
+        "Reduce unsupported answers"
+    ]
+}
+"""
+
+
+def test_candidate_generation():
+
+    failures = [
+        FailureCase(
+            case_id="case_17",
+            input="What is entity X?",
+            expected=(
+                "Answer using retrieved "
+                "knowledge graph evidence."
+            ),
+            actual=(
+                "Entity X is a company."
+            ),
+            failure_reason=(
+                "Answer was not grounded "
+                "in retrieved evidence."
+            ),
+            metric="faithfulness",
+        ),
+        FailureCase(
+            case_id="case_23",
+            input="Explain entity Y.",
+            expected=(
+                "Use retrieved context "
+                "before answering."
+            ),
+            actual=(
+                "Entity Y is related to Z."
+            ),
+            failure_reason=(
+                "Retrieved evidence was ignored."
+            ),
+            metric="faithfulness",
+        ),
+    ]
+
+    generator = CandidateGenerator(
+        llm_client=FakeLLM()
+    )
+
+    candidate = generator.generate(
+        current_prompt=(
+            "You are a Knowledge Graph RAG agent."
+        ),
+        failures=failures,
+    )
+
+    assert candidate.prompt_text
+
+    assert candidate.rationale
+
+    assert "case_17" in (
+        candidate.targeted_failures
+    )
+
+    assert "case_23" in (
+        candidate.targeted_failures
+    )
+
+    assert (
+        "grounding"
+        in candidate.expected_improvements[0].lower()
+    )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\test_comparator.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\test_hitl.py
+============================================================
+import pytest
+
+from app.hitl.state import (
+    PromotionState,
+    PromotionStateMachine,
+)
+
+from app.hitl.approval import (
+    ApprovalStatus,
+    HumanApprovalGate,
+)
+
+
+AGENT_ID = "test-agent"
+CANDIDATE_VERSION = 2
+
+
+# ============================================================
+# STATE MACHINE
+# ============================================================
+
+
+def create_state_machine():
+    machine = PromotionStateMachine()
+
+    machine.create(
+        agent_id=AGENT_ID,
+        candidate_version=CANDIDATE_VERSION,
+    )
+
+    return machine
+
+
+def move_to_approval(machine):
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    machine.mark_eligible(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Candidate passed evaluation.",
+    )
+
+    machine.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+
+def test_candidate_starts_created():
+    machine = create_state_machine()
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record is not None
+    assert record.state == PromotionState.CREATED
+
+
+def test_candidate_moves_to_evaluated():
+    machine = create_state_machine()
+
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.EVALUATED
+
+
+def test_candidate_becomes_eligible():
+    machine = create_state_machine()
+
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    machine.mark_eligible(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Score improved.",
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.ELIGIBLE
+    assert record.reason == "Score improved."
+
+
+def test_eligible_candidate_requires_human_approval():
+    machine = create_state_machine()
+
+    machine.mark_evaluated(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    machine.mark_eligible(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    # Candidate is evaluation-eligible, but has NOT
+    # received human approval.
+    #
+    # Therefore production promotion MUST be blocked.
+    with pytest.raises(PermissionError):
+        machine.mark_promoted(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_candidate_enters_pending_approval():
+    machine = create_state_machine()
+
+    move_to_approval(machine)
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert (
+        record.state
+        == PromotionState.PENDING_APPROVAL
+    )
+
+
+def test_approval_allows_promotion():
+    machine = create_state_machine()
+
+    move_to_approval(machine)
+
+    machine.approve(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Reviewed and approved.",
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.APPROVED
+
+    machine.mark_promoted(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.PROMOTED
+
+
+def test_rejected_candidate_cannot_be_promoted():
+    machine = create_state_machine()
+
+    move_to_approval(machine)
+
+    machine.reject(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        reason="Candidate introduces undesirable behavior.",
+    )
+
+    record = machine.get(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert record.state == PromotionState.REJECTED
+
+    with pytest.raises(PermissionError):
+        machine.mark_promoted(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_invalid_transition_is_blocked():
+    machine = create_state_machine()
+
+    with pytest.raises(ValueError):
+        machine.transition(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+            PromotionState.PROMOTED,
+        )
+
+
+# ============================================================
+# HUMAN APPROVAL GATE
+# ============================================================
+
+
+def test_approval_request_starts_pending():
+    gate = HumanApprovalGate()
+
+    request = gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert request.status == ApprovalStatus.PENDING
+    assert request.agent_id == AGENT_ID
+
+    assert (
+        request.candidate_version
+        == CANDIDATE_VERSION
+    )
+
+
+def test_pending_request_cannot_promote():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert (
+        gate.can_promote(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+        is False
+    )
+
+    with pytest.raises(PermissionError):
+        gate.require_approval(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_human_approval_allows_promotion():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    request = gate.approve(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        approved_by="rishi",
+        reason="Reviewed candidate.",
+    )
+
+    assert request.status == ApprovalStatus.APPROVED
+    assert request.approved_by == "rishi"
+    assert request.decided_at is not None
+
+    assert (
+        gate.can_promote(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+        is True
+    )
+
+    approved_request = gate.require_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    assert (
+        approved_request.status
+        == ApprovalStatus.APPROVED
+    )
+
+
+def test_human_rejection_blocks_promotion():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    request = gate.reject(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        rejected_by="rishi",
+        reason="Not safe to promote.",
+    )
+
+    assert request.status == ApprovalStatus.REJECTED
+
+    assert (
+        gate.can_promote(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+        is False
+    )
+
+    with pytest.raises(PermissionError):
+        gate.require_approval(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+        )
+
+
+def test_rejection_requires_reason():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    with pytest.raises(ValueError):
+        gate.reject(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+            rejected_by="rishi",
+            reason="",
+        )
+
+
+def test_decision_cannot_be_changed():
+    gate = HumanApprovalGate()
+
+    gate.request_approval(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+    )
+
+    gate.approve(
+        AGENT_ID,
+        CANDIDATE_VERSION,
+        approved_by="rishi",
+    )
+
+    with pytest.raises(ValueError):
+        gate.reject(
+            AGENT_ID,
+            CANDIDATE_VERSION,
+            rejected_by="rishi",
+            reason="Changed my mind.",
+        )
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\test_promotion.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\test_registry.py
+============================================================
+from app.db.database import SessionLocal
+from app.db.repositories import PromptRegistry
+
+
+def main():
+    db = SessionLocal()
+
+    try:
+        registry = PromptRegistry(db)
+
+        # =====================================================
+        # 1. GET OR CREATE AGENT
+        # =====================================================
+
+        agent = registry.get_agent(
+            "knowledge-graph-rag"
+        )
+
+        if agent is None:
+            agent = registry.create_agent(
+                name="knowledge-graph-rag",
+                description=(
+                    "Knowledge Graph RAG agent "
+                    "from Project 3."
+                ),
+            )
+
+            print(
+                f"Created agent: {agent.name}"
+            )
+        else:
+            print(
+                f"Using existing agent: {agent.name}"
+            )
+
+        # =====================================================
+        # 2. CREATE NEW PROMPT VERSION
+        # =====================================================
+
+        current_prompt = registry.get_active_prompt(
+            agent.id
+        )
+
+        parent_version = (
+            current_prompt.version
+            if current_prompt is not None
+            else None
+        )
+
+        prompt = registry.create_prompt_version(
+            agent_id=agent.id,
+            prompt_text=(
+                "You are a Knowledge Graph RAG agent. "
+                "Answer using grounded evidence."
+            ),
+            change_reason=(
+                "Test prompt version creation."
+            ),
+            parent_version=parent_version,
+            overall_score=0.70,
+            faithfulness_score=0.80,
+            relevancy_score=0.68,
+            correctness_score=0.62,
+        )
+
+        print(
+            f"\nCreated prompt version: v{prompt.version}"
+        )
+
+        # =====================================================
+        # 3. PROMOTE PROMPT
+        # =====================================================
+
+        promoted = registry.promote_prompt(
+            agent_id=agent.id,
+            version=prompt.version,
+            reason=(
+                "Test promotion of new prompt version."
+            ),
+            approved_by="human",
+        )
+
+        print(
+            f"Production prompt: v{promoted.version}"
+        )
+
+        # =====================================================
+        # 4. VERIFY ACTIVE PROMPT
+        # =====================================================
+
+        active = registry.get_active_prompt(
+            agent.id
+        )
+
+        print(
+            f"Active prompt: v{active.version}"
+        )
+
+        # =====================================================
+        # 5. LIST ALL PROMPT VERSIONS
+        # =====================================================
+
+        versions = registry.list_versions(
+            agent.id
+        )
+
+        print("\nPrompt Versions:")
+
+        for version in versions:
+            status = (
+                "ACTIVE"
+                if version.active
+                else "inactive"
+            )
+
+            print(
+                f"  v{version.version} | "
+                f"{status} | "
+                f"score={version.overall_score} | "
+                f"parent=v{version.parent_version}"
+            )
+
+        # =====================================================
+        # 6. ROLLBACK
+        # =====================================================
+
+        # Select an older version if one exists.
+        older_versions = [
+            version
+            for version in versions
+            if version.version != active.version
+        ]
+
+        if older_versions:
+            rollback_version = older_versions[-1]
+
+            rolled_back = registry.rollback(
+                agent_id=agent.id,
+                version=rollback_version.version,
+                reason=(
+                    "Testing prompt rollback "
+                    "capability."
+                ),
+                approved_by="human",
+            )
+
+            print(
+                f"\nRolled back to: "
+                f"v{rolled_back.version}"
+            )
+
+            active_after_rollback = (
+                registry.get_active_prompt(
+                    agent.id
+                )
+            )
+
+            print(
+                f"Active after rollback: "
+                f"v{active_after_rollback.version}"
+            )
+
+        else:
+            print(
+                "\nRollback skipped: "
+                "no older prompt version exists."
+            )
+
+        # =====================================================
+        # 7. DISPLAY CHANGELOG
+        # =====================================================
+
+        changelog = registry.get_changelog(
+            agent.id
+        )
+
+        print("\nPrompt Changelog:")
+
+        if not changelog:
+            print("  No changelog entries found.")
+
+        else:
+            for entry in changelog:
+                from_version = (
+                    f"v{entry.from_version}"
+                    if entry.from_version is not None
+                    else "None"
+                )
+
+                print(
+                    f"  {entry.action.upper()} | "
+                    f"{from_version} â†’ "
+                    f"v{entry.to_version} | "
+                    f"reason={entry.reason} | "
+                    f"before={entry.before_score} | "
+                    f"after={entry.after_score} | "
+                    f"margin={entry.improvement_margin}"
+                )
+
+        # =====================================================
+        # 8. FINAL STATE
+        # =====================================================
+
+        final_active = registry.get_active_prompt(
+            agent.id
+        )
+
+        print("\n" + "=" * 60)
+        print("PROMPT REGISTRY TEST COMPLETE")
+        print("=" * 60)
+
+        print(
+            f"Agent: {agent.name}"
+        )
+
+        print(
+            f"Total versions: "
+            f"{len(versions)}"
+        )
+
+        print(
+            f"Current production version: "
+            f"v{final_active.version}"
+        )
+
+        print(
+            f"Changelog entries: "
+            f"{len(changelog)}"
+        )
+
+        print("=" * 60)
+
+    finally:
+        db.close()
+
+
+if __name__ == "__main__":
+    main()
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\test_rollback.py
+============================================================
+
+
+============================================================
+FILE: C:\Users\codew\OneDrive\Desktop\my python scripts\Agentic AI\Agents\Self improving agent with automatic prompt promotion\tests\unit\test_tournament.py
+============================================================
+from app.evaluation.models import EvaluationCase
+from app.evaluation.runner import EvaluationRunner
+from app.improvement.tournament import TournamentRunner
+
+
+def fake_answer_generator(
+    prompt: str,
+    question: str,
+) -> str:
+
+    if "improved" in prompt.lower():
+        return "The expected answer is correct."
+
+    return "The expected answer is correct."
+
+
+def test_tournament_runs_baseline_and_candidate():
+
+    # ---------------------------------------------------------
+    # Small suite for unit testing.
+    #
+    # The real production tournament uses 30 cases.
+    # ---------------------------------------------------------
+
+    cases = [
+        EvaluationCase(
+            case_id="case_1",
+            question="Test question",
+            expected_answer=(
+                "The expected answer is correct."
+            ),
+        ),
+        EvaluationCase(
+            case_id="case_2",
+            question="Another question",
+            expected_answer=(
+                "The expected answer is correct."
+            ),
+        ),
+    ]
+
+    # ---------------------------------------------------------
+    # Evaluation runner
+    # ---------------------------------------------------------
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    # ---------------------------------------------------------
+    # Tournament runner
+    #
+    # required_case_count=2 is ONLY for this unit test.
+    # Production defaults to 30.
+    # ---------------------------------------------------------
+
+    tournament = TournamentRunner(
+        evaluation_runner=evaluator,
+        required_case_count=2,
+    )
+
+    # ---------------------------------------------------------
+    # Run tournament
+    # ---------------------------------------------------------
+
+    result = tournament.run(
+        baseline_version=1,
+        baseline_prompt="Original prompt",
+        candidate_version=2,
+        candidate_prompt="Improved prompt",
+        cases=cases,
+    )
+
+    # ---------------------------------------------------------
+    # Verify versions
+    # ---------------------------------------------------------
+
+    assert result.baseline_version == 1
+    assert result.candidate_version == 2
+
+    # ---------------------------------------------------------
+    # Verify both prompts were evaluated against
+    # the complete test suite.
+    # ---------------------------------------------------------
+
+    assert result.baseline.total_cases == 2
+    assert result.candidate.total_cases == 2
+
+    # ---------------------------------------------------------
+    # Both prompts intentionally produce the same answer
+    # in this test, so their scores should be identical.
+    # ---------------------------------------------------------
+
+    assert (
+        result.baseline.overall_score
+        == result.candidate.overall_score
+    )
+
+    # ---------------------------------------------------------
+    # Verify score delta
+    # ---------------------------------------------------------
+
+    assert result.score_delta == 0.0
+
+
+def test_tournament_rejects_wrong_case_count():
+
+    cases = [
+        EvaluationCase(
+            case_id="case_1",
+            question="Test question",
+            expected_answer="Expected answer.",
+        )
+    ]
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    tournament = TournamentRunner(
+        evaluation_runner=evaluator,
+        required_case_count=2,
+    )
+
+    try:
+        tournament.run(
+            baseline_version=1,
+            baseline_prompt="Original prompt",
+            candidate_version=2,
+            candidate_prompt="Improved prompt",
+            cases=cases,
+        )
+
+        assert False, (
+            "Tournament should reject an incorrect "
+            "number of regression cases."
+        )
+
+    except ValueError as exc:
+
+        assert (
+            "requires exactly 2 regression cases"
+            in str(exc)
+        )
+
+
+def test_tournament_default_requires_30_cases():
+
+    evaluator = EvaluationRunner(
+        answer_generator=fake_answer_generator,
+    )
+
+    # No required_case_count supplied.
+    # Therefore production default must be 30.
+    tournament = TournamentRunner(
+        evaluation_runner=evaluator,
+    )
+
+    assert (
+        tournament.required_case_count
+        == 30
+    )
